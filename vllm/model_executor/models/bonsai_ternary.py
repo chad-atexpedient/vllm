@@ -22,7 +22,6 @@ from __future__ import annotations
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
-from vllm.model_executor.models.registry import ModelInfo
 
 
 class Bonsai2p5ConfigMixin:
