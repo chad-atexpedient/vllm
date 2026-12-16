@@ -1,44 +1,77 @@
 # vllm-prism
 
 Fork of [vLLM](https://github.com/vllm-project/vllm) adding support for
-PrismML ternary models — **Bonsai 2.5 27B** (`qwen35` arch) and
-**CTRL-35B-A3B** (`qwen4exp` arch) — including on a single NVIDIA L40S (46 GB)
-with YaRN long-context profiles.
+PrismML ternary models, beginning with **Bonsai 2.5 27B** (`qwen35`) and later
+**CTRL-35B-A3B** (`qwen4exp`).
 
-Branch: `bonsai-ternary` (from v0.35.0). See [`PRISM_PLAN.md`](PRISM_PLAN.md)
-for the measured blockers, the extracted ternary dequant specs, and milestones.
+- Repository: <https://github.com/chad-atexpedient/vllm>
+- Branch: `bonsai-ternary` (based on vLLM v0.35.0)
+- Status date: 2026-12-16
 
-## Why
+## Current status
 
-Neither model runs on stock vLLM today (verified Dec 16, 2026 on a pit2 L40S pod):
+### What is verified
 
-- Bonsai 2.5 ships **GGUF-only** with ternary GGML types (PTQ1_0 = 143,
-  PQ2_0 = 142) that stock llama.cpp and vLLM reject; the packings require the
-  PrismML llama.cpp fork.
-- CTRL-35B's BF16 safetensors are ~115 GB (over one L40S), its GGUF quants are
-  llama.cpp-only, and `qwen4exp` (MoE 256 + recurrent layers + per-layer
-  embeddings + MTP) has no upstream vLLM implementation.
+- `tools/prism_ternary_to_hf.py` converts PTQ1_0/PQ2_0 GGUF weights into
+  Hugging Face safetensors.
+- PTQ1_0 dequantization is **element-exact against the PrismML llama.cpp fork's
+  C implementation** on live Bonsai 2.5 model bytes (0 sampled mismatches; full
+  per-block ternary contract passed).
+- The converter produced a 51 GB BF16 checkpoint: **723 tensors, 7 shards**.
+- Tensor-layout mapping was implemented for:
+  - full attention: fused gated Q + K + V -> `self_attn.qkv_proj`;
+  - linear attention: `[q|k|v|z]` -> `in_proj_qkvz`;
+  - `[b|a]` -> `in_proj_ba`;
+  - `conv1d`, `A_log`, `dt_bias`, normalization, attention/MLP projections;
+  - GGUF `blk.N.*` -> HF `model.layers.N.*`.
+- `Bonsai2p5ForCausalLM` imports on vLLM 0.35.0 and handles Bonsai's dense FFNs
+  (the upstream Qwen3Next class otherwise assumes at least one MoE layer).
+- The converted model **boots under vLLM** with dynamic FP8 at `max_model_len=16384`
+  on one NVIDIA L40S, using **40,475 MiB** of VRAM. `/v1/models` returns 200.
 
-## Status
+### What is not verified / not ready
 
-- **M1 (done, verified):** `tools/prism_ternary_to_hf.py` converts ternary GGUF
-  → BF16 safetensors. The PTQ1_0 dequant is verified **element-exact against
-  the PrismML fork's C implementation** on live model bytes (0 mismatches,
-  blk.0 and blk.63 tensors, full per-block ternary contract).
-- **M2 (in progress):** `vllm/model_executor/models/bonsai_ternary.py`
-  registers `Bonsai2p5ForCausalLM` on the Qwen3Next hybrid-attention engine
-  (same 75% linear / 25% full pattern); fused-qkv splits, multi-section RoPE,
-  and the registry entry are pending — see the checklist in that file.
-- **M3 (planned):** FP8 checkpoint (~27 GB, fits one L40S), YaRN serving
-  profile, generation-parity gate against llama.cpp.
+The first completion did **not** pass semantic parity:
 
-## Usage (converter)
+- Prompt: `What is 17% of 2400? Answer with just the number.`
+- Expected: `408`
+- Observed: an invalid/gibberish multilingual-token sequence through the
+  80-token cap.
+
+Therefore the fork is **experimental and not deployment-ready**. A successful
+server boot is not a successful model port. The next gate is to locate the
+remaining tensor/config mismatch and pass deterministic arithmetic plus the
+same staircase tasks used against llama.cpp.
+
+## Why this fork exists
+
+Stock vLLM cannot load the released artifacts directly:
+
+- Bonsai 2.5 ships GGUF/MLX, including ternary GGML types PTQ1_0 (143) and
+  PQ2_0 (142). Stock tooling does not implement these packed kernels.
+- CTRL-35B's BF16 safetensors are roughly 115 GB, larger than one 46 GB L40S,
+  while its available GGUF quants are not a native vLLM serving format.
+- CTRL's `qwen4exp` architecture adds 256-expert MoE, recurrent layers,
+  per-layer embeddings, and MTP; it remains future work.
+
+## Converter usage
 
 ```sh
 python tools/prism_ternary_to_hf.py Ternary-Bonsai-2.5-27B-PTQ1_0.gguf \
-  --out ./bonsai-2.5-hf            # full conversion
-python tools/prism_ternary_to_hf.py MODEL.gguf --verify-only   # dequant contract check
+  --out ./bonsai-2.5-hf --shard-gb 8
+
+python tools/prism_ternary_to_hf.py MODEL.gguf --verify-only
+python tools/prism_ternary_to_hf.py MODEL.gguf --check-shapes
 ```
 
-Benchmarks and measurement context: converted models are gated on answer parity
-with the llama.cpp pod runs before any serving claim.
+## Next engineering gates
+
+1. Compare mapped tensor names/shapes against the instantiated vLLM parameter
+   inventory and identify the source of semantic corruption.
+2. Add layer-by-layer activation parity against the PrismML llama.cpp fork on a
+   deterministic one-token probe.
+3. Pass `408` arithmetic smoke test.
+4. Pass 8K/16K staircase answer parity.
+5. Only then add the YaRN serving profile and make any performance claim.
+
+See [`PRISM_PLAN.md`](PRISM_PLAN.md) for architecture details and measured context results.

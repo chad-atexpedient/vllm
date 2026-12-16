@@ -1,57 +1,110 @@
-# vllm-prism: ternary Bonsai/CTRL support for vLLM
+# vllm-prism: ternary Bonsai / CTRL support
 
-Branch: `bonsai-ternary` (from vLLM v0.35.0). Goal: serve PrismML ternary models
-(Bonsai 2.5 27B, CTRL-35B-A3B) on vLLM, including on a single L40S, with YaRN
-long-context profiles.
+Branch: `bonsai-ternary`, based on vLLM v0.35.0.
 
-## Why (measured Dec 16, 2026)
+## Executive status — 2026-12-16
 
-Stock vLLM cannot load either model (verified on the pit2 GPU pod):
+| Milestone | Status | Evidence |
+|---|---|---|
+| PTQ1_0 dequant | **Passed** | Element-exact vs PrismML fork C dequant on live model blocks; signed-wrap and GGUF-alignment bugs found and fixed |
+| GGUF -> HF conversion | **Passed structurally** | 723 tensors, seven safetensors shards, 51 GB BF16; zero `blk.`-prefixed keys after rewrite |
+| vLLM class registration | **Passed structurally** | `Bonsai2p5ForCausalLM` imports on vLLM 0.35.0; dense-FFN override added |
+| vLLM server boot | **Passed** | Dynamic FP8, 16K model length, one L40S, 40,475 MiB VRAM, `/v1/models` 200 |
+| Semantic parity | **Failed** | Arithmetic prompt expected `408`; completion was gibberish through the 80-token cap |
+| Deployment readiness | **No** | Blocked until deterministic + staircase parity pass |
 
-| Blocker | Evidence |
-|---|---|
-| Bonsai 2.5 GGUF types 142/143 unknown | `ggml type 143 not in [0,44)` from stock llama.cpp b13002; vLLM GGUF loader reads the same container |
-| No HF unpacked release for 2.5 | prism-ml publishes GGUF/MLX only; older models have community unpacks |
-| CTRL-35B BF16 ~115 GB | exceeds one L40S (46 GB); GGUF quants are llama.cpp-only formats |
-| CTRL arch `qwen4exp` | MoE(256, 8 used) + recurrent layers + per-layer embeddings + MTP — no upstream vLLM arch |
+## Measured runtime results outside vLLM
 
-## What the PrismML fork gave us (extracted, verified against source)
+Terrabeam + llama.cpp on one NVIDIA L40S (46 GB):
 
-- `GGML_TYPE_PTQ1_0 = 143` ("Prism-private ternary, group 128"): block = 24 B qs
-  (5 trits/byte, TQ1_0 base-3 trick) + 2 B qh (4 trits/byte) + fp16 scale per 128
-  weights. Decode order: stage chunks {32, 16, 8} over qs (24 B -> chunks of 16
-  then 8 actually emit; trit-major within a chunk), then qh. Value = `(byte * 3^n
-  mod 256) * 3 >> 8 - 1` scaled by `d`.
-- `GGML_TYPE_PQ2_0 = 142`: 2-bit codes little-endian per byte, `00=-1, 01=0, 10=+1, 11=+2`,
-  fp16 scale per 128 weights.
-- `qwen35` arch = Qwen3-Next family: gated delta net (ssm conv 4, state 128,
-  groups 16, inner 6144, dt rank 48) + full attention layers, pattern
-  "every 4th layer dense" (`set_recr_pattern(4, dense_first=false)`; blocks 0-2
-  linear, block 3 full, ...). Multi-section RoPE (`rope.dimension_sections`),
-  freq_base 1e7, native context 262,144.
-- `qwen4exp` arch (CTRL-35B-A3B): 41 blocks, 256 experts / 8 used + shared FFN,
-  explicit `attention.recurrent_layers` bool array, per-layer input embeddings
-  (PLE, 128), 1 MTP (nextn) layer, native context 1,048,576.
+| Model / quant | Verified context ceiling | YaRN | KV | VRAM |
+|---|---:|---:|---|---:|
+| Bonsai 2.5 27B PTQ1_0 | 4,194,304 | x16 | q4_0 | 40.6 GB |
+| CTRL-35B IQ1_M | 4,194,304 | x4 | q4_0 | 41.6 GB |
+| CTRL-35B Q4_K_XL | 524,288 | native | q4_0 | 28.3 GB |
 
-## Milestones
+Staircase recall through 256K remained 90-100% for Bonsai 2.5 and 80-100%
+for CTRL-35B; CTRL ledger-on recall improved the 256K endpoint from 80% to 90%
+and calculation accuracy from 72.7% to 90.9%.
 
-- **M1 — weights converter** (`tools/prism_ternary_to_hf.py`): PTQ1_0/PQ2_0/Q2_0
-  GGUF -> BF16 safetensors in Qwen3-Next-compatible layout + `config.json`.
-  Dequant implemented from the extracted specs above; verify mode dequantizes
-  sample tensors and asserts values in {-1,0,1} x d (PTQ1_0) / {-1..2} x d (PQ2_0).
-- **M2 — arch registration**: `Bonsai2p5ForCausalLM` subclassing
-  `Qwen3NextForCausalLM` (same hybrid, different tensor naming/fused-qkv split and
-  multi-section RoPE). CTRL `Qwen4ExpForCausalLM` starts from Qwen3-Next-MoE +
-  PLE + MTP add-ons.
-- **M3 — serving profile**: FP8 checkpoint (Bonsai 2.5 unpacked BF16 ~54 GB does
-  not fit one L40S; FP8 ~27 GB does), YaRN defaults, docs, accuracy parity gate
-  against the pod's llama.cpp answers (staircase tasks as the test set).
+## Extracted format and architecture facts
 
-## Non-goals / notes
+### PTQ1_0 (GGML type 143)
 
-- No fork of llama.cpp needed — it already works there (PrismML fork for ternary
-  kernels; official builds for Q2_0 >= b11556).
-- vLLM prefix caching + continuous batching are the reason for this port
-  (multi-user serving), not single-user throughput: measured llama.cpp prefill
-  ~255 tok/s at 1M context on one L40S; vLLM value-add is concurrency + the
-  OpenAI server surface.
+- Group size 128.
+- Block: 24-byte `qs` (five base-3 trits/byte), 2-byte `qh` (four
+  trits/byte), fp16 scale `d`.
+- Effective decode stages: 16-byte chunk, 8-byte chunk, then qh; trit-major.
+- Value: `((((byte * 3^n) & 0xff) * 3) >> 8) - 1`, multiplied by `d`.
+- Converter correctness depends on signed integer arithmetic and 32-byte GGUF
+  data-section alignment; both produced real bugs during implementation and are
+  now covered by the exact-match gate.
+
+### PQ2_0 (GGML type 142)
+
+- Group size 128.
+- 32 bytes of 2-bit values plus fp16 scale.
+- Little-endian 2-bit codes: `00=-1, 01=0, 10=+1, 11=+2`.
+
+### Bonsai 2.5 `qwen35`
+
+- 64 dense blocks, hidden size 5120, vocabulary 248,320.
+- Native context 262,144; RoPE theta 1e7; sections `[11, 11, 10, 0]`.
+- 75% gated-delta-net linear layers and 25% full-attention layers (every fourth
+  layer full, dense-last pattern).
+- Full attention: 24 query heads, four KV heads, head dimension 256, gated
+  query output. GGUF full-layer Q is `[q|gate]`; K/V are separate.
+- Linear attention: key dim 2048, value dim 6144, qkv dim 10240, separate
+  6144-dimensional z gate; SSM state 128, 16 key groups, 48 value heads,
+  convolution kernel four.
+
+### CTRL `qwen4exp`
+
+- 41 blocks, 256 experts / eight active, shared expert, recurrent-layer array,
+  per-layer embeddings, one MTP layer, native context 1,048,576.
+- A separate model implementation is required after Bonsai parity is achieved.
+
+## Implementation state
+
+### M1 — converter
+
+Complete structurally:
+
+- `tools/prism_ternary_to_hf.py`
+- PTQ1_0 / PQ2_0 dequant
+- GGUF parser that tolerates private type IDs
+- sharded safetensors output + index
+- tokenizer extracted from GGUF into HF files
+- config generation
+- full/linear attention tensor mapping and folding
+
+### M2 — Bonsai vLLM model
+
+Partially complete:
+
+- `Bonsai2p5ForCausalLM` on the Qwen3Next engine
+- dense-FFN handling (upstream class assumes MoE metadata)
+- registry entry patched in the test venv
+- server boots under dynamic FP8
+
+Blocked on semantic parity. Highest-priority checks:
+
+1. Validate every converted parameter name against the instantiated parameter
+   inventory; fail on missing/unexpected keys rather than allowing a permissive
+   load.
+2. Revisit ordering in `in_proj_qkvz`, `in_proj_ba`, and full gated QKV.
+3. Verify A-log transform/sign convention and gated-delta-net normalization.
+4. Verify config values expected by vLLM vs names emitted by the converter.
+5. Add layer-by-layer activation comparison against llama.cpp.
+
+### M3 — parity and serving
+
+Not complete:
+
+- arithmetic smoke (`408`)
+- 8K/16K staircase parity
+- production FP8 artifact
+- YaRN vLLM serving profile
+- throughput/concurrency benchmark
+
+No performance or deployment claim should be made until M3 parity passes.

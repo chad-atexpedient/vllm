@@ -21,7 +21,10 @@ M2 checklist (do not mark complete until each is verified):
 from __future__ import annotations
 
 from vllm.config import VllmConfig
-from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
+from vllm.model_executor.models.qwen3_next import (
+    Qwen3NextForCausalLM,
+    Qwen3NextSparseMoeBlock,
+)
 
 
 class Bonsai2p5ConfigMixin:
@@ -50,6 +53,19 @@ class Bonsai2p5ForCausalLM(Bonsai2p5ConfigMixin, Qwen3NextForCausalLM):
         vllm_config.model_config.hf_config = Bonsai2p5ConfigMixin.normalize(
             vllm_config.model_config.hf_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def set_moe_parameters(self):
+        """Bonsai 2.5 27B has dense FFNs everywhere; the base class asserts at
+        least one Qwen3NextSparseMoeBlock (Qwen3-Next-80B is all-MoE)."""
+        moe_layers = [
+            layer.mlp.experts
+            for layer in self.model.layers
+            if isinstance(layer.mlp, Qwen3NextSparseMoeBlock)
+        ]
+        if not moe_layers:
+            self.moe_layers = []
+            return
+        super().set_moe_parameters()
 
 
 # Registration: vLLM resolves architectures through the static dict in
